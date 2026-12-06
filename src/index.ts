@@ -1,5 +1,4 @@
 import express from 'express';
-import { randomUUID } from 'node:crypto';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { mcpAuthRouter } from '@modelcontextprotocol/sdk/server/auth/router.js';
@@ -16,7 +15,10 @@ import { registerPaymentTools } from './payments/tools.js';
 import { registerSalesTools } from './sales/tools.js';
 import { registerMerTools } from './mer.js';
 import { registerOpsTools } from './ops/tools.js';
+import { registerNetTools } from './net/tools.js';
+import { registerKnowledgeTools, knowledgeAvailable } from './knowledge/tools.js';
 import { registerJournalTools } from './journal.js';
+import { registerIgflowTools, igflowRouter } from './igflow.js';
 import { registerMetaMapTools, syncAll as syncMetaMaps } from './meta/map.js';
 import { adminRouter } from './admin/router.js';
 import { loadStore } from './store.js';
@@ -24,10 +26,11 @@ import { registerDigestTools, scheduleDigest } from './digest.js';
 
 function buildServer(): McpServer {
   const server = new McpServer(
-    { name: 'necom-data', version: '1.6.0' },
+    { name: 'necom-data', version: '1.7.0' },
     {
       instructions:
         'NeCom butiksdata, journal och ops. Börja ALLTID med daily_digest (cachad, billig) och gå bara vidare om en flagga eller uppgiften kräver det; därefter brand_status <brand> (senaste ändring, nästa checkpoint, öppna problem) och brand_list (Meta-ID:n, marginal). Logga varje skrivande åtgärd, beslut och rapport med journal_add. sales_summary/mer_summary fungerar för alla varumärken; woo_* för WooCommerce-detaljer, supabase_sales_breakdown för egna plattformar, ga4_*, gsc_*, stripe_*/mollie_* för respektive källa. ' +
+        'Bolags-, varumärkes-, produkt-, system- och projektkontext (NeCom Knowledge Core): knowledge_overview först, sedan knowledge_search/knowledge_entity/knowledge_document; bevara källmärkningen ([sagt]/[härlett]/[osäker]/[konflikt]) och verifiera driftsiffror i källsystemen. ' +
         'Datum: YYYY-MM-DD eller relativt ("7d"). För MER: hämta annonskostnad från Meta Ads MCP och skicka in i mer_summary. Persondata returneras aldrig. ' +
         'ops_*-verktyg (om aktiva) ändrar infrastruktur: skrivande anrop kräver confirm=true – be alltid Linus om ja och beskriv exakt vad som händer.',
     },
@@ -44,6 +47,9 @@ function buildServer(): McpServer {
   registerPaymentTools(server);
   registerMerTools(server);
   registerOpsTools(server);
+  registerNetTools(server);
+  registerKnowledgeTools(server);
+  registerIgflowTools(server);
   return server;
 }
 
@@ -81,46 +87,45 @@ async function main(): Promise<void> {
   });
 
   app.use('/admin', adminRouter());
+  app.use('/igflow', igflowRouter());
   app.get('/', (_req, res) => res.redirect('/admin'));
   app.get('/health', (_req, res) =>
     res.json({
       ok: true,
-      version: '1.6.0',
+      version: '1.7.0',
       brands: brands().map((b) => ({ key: b.key, platform: b.platform, sales: Boolean(b.woo || b.supabase), ga4: Boolean(b.ga4Property), gsc: Boolean(b.gscSite), meta: Boolean(b.metaAccount) })),
       ga4: ga4Configured(),
       stripe: Boolean(config.stripeSecretKey),
       mollie: Boolean(config.mollieAccessToken),
       ops: config.ops.enabled,
       meta_sync: Boolean(config.metaAccessToken),
+      knowledge: knowledgeAvailable(),
     }),
   );
 
-  const transports = new Map<string, StreamableHTTPServerTransport>();
   const auth = requireBearerAuth({ verifier: provider, requiredScopes: ['read'], resourceMetadataUrl: `${config.publicUrl}/.well-known/oauth-protected-resource/mcp` });
 
-  app.all('/mcp', auth, express.json({ limit: '2mb' }), async (req, res) => {
-    const sessionId = req.header('mcp-session-id');
-    let transport = sessionId ? transports.get(sessionId) : undefined;
-    if (!transport) {
-      if (req.method !== 'POST' || sessionId) {
-        res.status(400).json({ jsonrpc: '2.0', error: { code: -32000, message: 'Ogiltig eller saknad session. Skicka initialize först.' }, id: null });
-        return;
-      }
-      transport = new StreamableHTTPServerTransport({
-        sessionIdGenerator: () => randomUUID(),
-        onsessioninitialized: (id) => {
-          transports.set(id, transport!);
-        },
-        onsessionclosed: (id) => {
-          transports.delete(id);
-        },
-      });
-      transport.onclose = () => {
-        if (transport?.sessionId) transports.delete(transport.sessionId);
-      };
-      await buildServer().connect(transport);
+  // Stateless: ny McpServer + transport per POST, så att pågående chattar överlever omstarter.
+  // Ett inkommande mcp-session-id ignoreras.
+  app.post('/mcp', auth, express.json({ limit: '2mb' }), async (req, res) => {
+    delete req.headers['mcp-session-id'];
+    const server = buildServer();
+    const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
+    res.on('close', () => {
+      void transport.close();
+      void server.close();
+    });
+    try {
+      await server.connect(transport);
+      await transport.handleRequest(req, res, req.body);
+    } catch (err) {
+      console.error('[mcp]', err instanceof Error ? err.stack ?? err.message : err);
+      if (!res.headersSent) res.status(500).json({ jsonrpc: '2.0', error: { code: -32603, message: 'Internt fel' }, id: null });
     }
-    await transport.handleRequest(req, res, req.body);
+  });
+
+  app.all('/mcp', auth, (_req, res) => {
+    res.status(405).set('Allow', 'POST').json({ jsonrpc: '2.0', error: { code: -32000, message: 'Metoden stöds inte (stateless server). Använd POST.' }, id: null });
   });
 
   // Kampanjkartan: synka vid start och var 6:e timme om Meta-token finns.
@@ -130,7 +135,7 @@ async function main(): Promise<void> {
 
   const host = process.env.HOST ?? '127.0.0.1';
   app.listen(config.port, host, () => {
-    console.log(`necom-data-mcp 1.5.0 lyssnar på ${host}:${config.port} – publik URL ${config.publicUrl}/mcp`);
+    console.log(`necom-data-mcp 1.7.0 lyssnar på ${host}:${config.port} – publik URL ${config.publicUrl}/mcp`);
     console.log(`Varumärken: ${brands().map((b) => `${b.key}(${b.platform})`).join(', ') || '(inga)'} | GA4/GSC: ${config.ga4Credentials ? 'ja' : 'nej'} | Stripe: ${config.stripeSecretKey ? 'ja' : 'nej'} | Mollie: ${config.mollieAccessToken ? 'ja' : 'nej'} | Ops: ${config.ops.enabled ? 'PÅ' : 'av'}`);
   });
 }

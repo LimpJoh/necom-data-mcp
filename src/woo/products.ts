@@ -218,4 +218,48 @@ export function registerWooProductTools(server: McpServer): void {
       }
     },
   );
+
+  server.registerTool(
+    'woo_product_import',
+    {
+      title: 'Skapa eller uppdatera produkter (designtilläggets import, kräver confirm)',
+      description:
+        'Skapar eller uppdaterar produkter i en butik som kör tillägget NeCom Design (0.19 eller senare), utan installationsfil. En produkt beskrivs med slug (krävs), name, price, status (draft om inget anges för nya), short_description, description, categories, tags, recipients (mottagare), images (https-adresser, första blir produktbild), design (designprofil), attributes ([{name, options, variation}]), variations ("all" eller rader med attributes, price, sku, image), variation_images ({"Färg": {"Svart": "https://…"}}), price_by ({"Tryck": {"Namn eller text": 179}}) och delivery ({stock, order, own, order_values, own_values}). Samma slug två gånger uppdaterar samma produkt. Kräver att varumärket har skrivning tillåten i admin och confirm=true. Publicering (status publish) kräver Linus uttryckliga ja. Max 10 produkter per anrop.',
+      inputSchema: {
+        brand: z.string(),
+        products: z.array(z.object({ slug: z.string().min(1) }).passthrough()).min(1).max(10),
+        confirm: z.boolean().optional(),
+      },
+    },
+    async ({ brand, products, confirm }) => {
+      try {
+        const b = getBrand(brand);
+        if (!b.allowWrites) throw new Error(`Skrivning är inte tillåten för "${b.key}". Slå på "Tillåt produktändringar" under Varumärken → Redigera i admin.`);
+        if (!confirm) throw new Error('Skrivande åtgärd kräver confirm=true. Visa Linus vad som skapas eller ändras och be om ja först.');
+        const c = clientFor(b);
+        const results: Record<string, unknown>[] = [];
+        // En i taget: en produkt med många varianter och bilder kan ta tid, och ett fel ska inte stoppa resten.
+        for (const product of products) {
+          try {
+            results.push(await c.post<Record<string, unknown>>('necom-design/v1', 'products/import', product));
+          } catch (e) {
+            results.push({ slug: product.slug, error: (e as Error).message.slice(0, 300) });
+          }
+        }
+        const ok = results.filter((r) => !r.error);
+        await audit(b.key, 'product_import', { slugs: products.map((p) => p.slug), results });
+        await appendJournal({
+          brand: b.key,
+          type: 'change',
+          title: `Woo: ${ok.length} produkt(er) importerade${results.length - ok.length ? `, ${results.length - ok.length} misslyckades` : ''}`,
+          detail: results.map((r) => `${String(r.slug)}: ${r.error ? `fel – ${String(r.error)}` : `${r.created ? 'skapad' : 'uppdaterad'}, ${String(r.status)}`}`).join('; ').slice(0, 4000),
+          refs: { product_ids: ok.map((r) => String(r.id)).join(',') },
+          source: 'woo_product_import',
+        }).catch(() => undefined);
+        return textResult({ brand: b.key, imported: ok.length, failed: results.length - ok.length, results });
+      } catch (e) {
+        return errorResult(e);
+      }
+    },
+  );
 }

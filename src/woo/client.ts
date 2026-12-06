@@ -22,6 +22,9 @@ export interface WooOrder {
   created_via?: string;
 }
 
+/** Namnrymder servern får anropa. necom-design/v1 är designtilläggets produktimport. */
+export type WooNamespace = 'wc/v3' | 'wc-analytics' | 'necom-design/v1';
+
 export class WooClient {
   constructor(private store: WooStore) {}
 
@@ -29,7 +32,7 @@ export class WooClient {
     return 'Basic ' + Buffer.from(`${this.store.user}:${this.store.appPassword}`).toString('base64');
   }
 
-  async get<T>(namespace: 'wc/v3' | 'wc-analytics', endpoint: string, params: Record<string, string | number | undefined> = {}): Promise<{ data: T; totalPages: number; total: number }> {
+  async get<T>(namespace: WooNamespace, endpoint: string, params: Record<string, string | number | undefined> = {}): Promise<{ data: T; totalPages: number; total: number }> {
     const url = new URL(`${this.store.url}/wp-json/${namespace}/${endpoint}`);
     for (const [k, v] of Object.entries(params)) if (v !== undefined && v !== '') url.searchParams.set(k, String(v));
     const res = await fetch(url, {
@@ -47,12 +50,12 @@ export class WooClient {
     };
   }
 
-  private async send<T>(method: 'POST' | 'PUT', namespace: 'wc/v3' | 'wc-analytics', endpoint: string, body: unknown): Promise<T> {
+  private async send<T>(method: 'POST' | 'PUT', namespace: WooNamespace, endpoint: string, body: unknown): Promise<T> {
     const res = await fetch(`${this.store.url}/wp-json/${namespace}/${endpoint}`, {
       method,
       headers: { Authorization: this.authHeader, Accept: 'application/json', 'Content-Type': 'application/json', 'User-Agent': 'necom-data-mcp/1.0' },
       body: JSON.stringify(body),
-      signal: AbortSignal.timeout(60_000),
+      signal: AbortSignal.timeout(namespace === "necom-design/v1" ? 240_000 : 60_000),
     });
     if (!res.ok) {
       const text = await res.text().catch(() => '');
@@ -61,11 +64,11 @@ export class WooClient {
     return (await res.json()) as T;
   }
 
-  post<T>(namespace: 'wc/v3' | 'wc-analytics', endpoint: string, body: unknown): Promise<T> {
+  post<T>(namespace: WooNamespace, endpoint: string, body: unknown): Promise<T> {
     return this.send<T>('POST', namespace, endpoint, body);
   }
 
-  put<T = unknown>(namespace: 'wc/v3' | 'wc-analytics', endpoint: string, body: unknown): Promise<T> {
+  put<T = unknown>(namespace: WooNamespace, endpoint: string, body: unknown): Promise<T> {
     return this.send<T>('PUT', namespace, endpoint, body);
   }
 
