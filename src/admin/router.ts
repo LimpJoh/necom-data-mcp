@@ -10,6 +10,7 @@ import { brands, brandCard } from '../brands.js';
 import { loadStore, upsertBrand, deleteBrand, updateSettings, storeSync, type StoredBrand } from '../store.js';
 import { checkAll, checkBrand, serviceAccountEmail } from './health.js';
 import { readJournal, appendJournal, brandStatus, ENTRY_TYPES, type EntryType } from '../journal.js';
+import { listChannels, readMessages, markSeen, addMessage, chatApiKey, ntfyTopic, summary as chatSummary } from '../chat.js';
 import { enrichedMap, syncFromGraph, loadNotes, saveNotes } from '../meta/map.js';
 
 interface Session {
@@ -80,6 +81,7 @@ function page(title: string, body: string, active = '', flash?: { ok?: string; e
     ['/admin', 'Översikt'],
     ['/admin/brands', 'Varumärken'],
     ['/admin/journal', 'Journal'],
+    ['/admin/chat', 'Chatt'],
     ['/admin/map', 'Kampanjkarta'],
     ['/admin/settings', 'Inställningar'],
     ['/admin/connect', 'Koppla Claude'],
@@ -474,6 +476,55 @@ ${b.checks.map((c) => `<div class="chk"><span class="dot ${statusClass(c.status)
     if (!f.title?.trim()) return res.redirect('/admin/journal');
     await appendJournal({ brand: f.brand || 'platform', type, title: f.title.trim().slice(0, 200), detail: f.detail?.trim() || undefined, next_check: /^\d{4}-\d{2}-\d{2}$/.test(f.next_check ?? '') ? f.next_check : undefined, source: 'admin' });
     return res.redirect('/admin/journal?ok=Post+sparad');
+  });
+
+  // ---------- Chatt ----------
+  r.get('/chat', async (req, res) => {
+    const s = (req as unknown as { session: Session }).session;
+    const list = await listChannels();
+    const current = typeof req.query.channel === 'string' && list.some((c) => c.id === req.query.channel) ? String(req.query.channel) : '';
+    let thread = '';
+    if (current) {
+      const messages = await readMessages(current, undefined, 300);
+      await markSeen(current, 'owner');
+      const ch = list.find((c) => c.id === current)!;
+      thread = `<div class="card"><h2>${esc(ch.title)} <span class="muted small">${esc(ch.id)}</span></h2>
+<div id="thread" style="max-height:55vh;overflow:auto;display:flex;flex-direction:column;gap:.5rem;padding:.25rem">${messages
+        .map(
+          (m) => `<div style="max-width:78%;align-self:${m.from === 'owner' ? 'flex-end' : 'flex-start'};background:${m.from === 'owner' ? 'rgba(90,140,255,.18)' : 'rgba(127,127,127,.14)'};border-radius:12px;padding:.5rem .75rem"><div class="small muted">${esc(m.author)} · ${esc(m.ts.replace('T', ' ').slice(0, 16))}</div><div style="white-space:pre-wrap;overflow-wrap:anywhere">${esc(m.text)}</div></div>`,
+        )
+        .join('')}</div>
+<form method="post" action="/admin/chat/reply" style="margin-top:.75rem"><input type="hidden" name="_csrf" value="${s.csrf}"><input type="hidden" name="channel" value="${esc(current)}">
+<textarea name="text" required maxlength="4000" placeholder="Skriv ett svar" style="min-height:70px" autofocus></textarea><button>Skicka</button></form></div>
+<script>var t=document.getElementById('thread');t.scrollTop=t.scrollHeight;var last=${JSON.stringify(ch.last_ts)};setInterval(function(){fetch('/admin/chat/poll').then(function(r){return r.json()}).then(function(d){var f=document.querySelector('textarea[name=text]');if(d.latest>last&&!f.value)location.reload()})},8000)</script>`;
+    }
+    const rows = list
+      .map((c) => `<tr><td><a href="/admin/chat?channel=${encodeURIComponent(c.id)}"><b>${esc(c.title)}</b></a>${c.unread.owner && c.id !== current ? ` <span style="background:var(--warn);color:#000;border-radius:999px;padding:0 .45rem;font-size:.75rem">${c.unread.owner}</span>` : ''}<br><span class="small muted">${esc(c.id)}</span></td><td class="small">${esc(c.last_from === 'owner' ? 'Du: ' : '')}${esc(c.last_text)}</td><td class="small muted" style="white-space:nowrap">${esc(c.last_ts.replace('T', ' ').slice(0, 16))}</td></tr>`)
+      .join('');
+    res.type('html').send(
+      page(
+        'Chatt',
+        `<h1>Chatt</h1>${thread}
+<div class="card"><h2>Kanaler</h2><table><thead><tr><th>Motpart</th><th>Senaste</th><th>När</th></tr></thead><tbody>${rows || '<tr><td colspan="3" class="muted">Inga chattar än. En kanal skapas när en återförsäljare skriver första gången.</td></tr>'}</tbody></table></div>
+<div class="card"><h2>Koppling</h2>
+<p class="small">Sajterna och Notch når navet på <code>${esc(config.publicUrl)}/chat</code> med nyckeln nedan. Klistra in den i WP-admin under NeCom Core → Chatt, och i Notch. Lägg den aldrig i en webbläsare eller i en chatt.</p>
+<details><summary>Visa API-nyckeln</summary><p><code style="overflow-wrap:anywhere">${esc(await chatApiKey())}</code></p></details>
+<p class="small">Notiser till mobilen: installera appen ntfy och prenumerera på ämnet <code>${esc(await ntfyTopic())}</code>. Ämnet är slumpat, dela det inte.</p></div>${current ? '' : `<script>var last=${JSON.stringify(list[0]?.last_ts ?? '')};setInterval(function(){fetch('/admin/chat/poll').then(function(r){return r.json()}).then(function(d){if(d.latest>last)location.reload()})},10000)</script>`}`,
+        '/admin/chat',
+      ),
+    );
+  });
+
+  r.get('/chat/poll', async (_req, res) => {
+    res.json(await chatSummary('owner'));
+  });
+
+  r.post('/chat/reply', async (req, res) => {
+    if (!csrfOk(req)) return res.status(403).send('CSRF');
+    const f = req.body as Record<string, string>;
+    const channel = String(f.channel ?? '');
+    if (f.text?.trim() && (await listChannels()).some((c) => c.id === channel)) await addMessage({ channel, from: 'owner', author: 'Linus', text: f.text });
+    return res.redirect(`/admin/chat?channel=${encodeURIComponent(channel)}`);
   });
 
   // ---------- Kampanjkarta ----------
