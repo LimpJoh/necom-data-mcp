@@ -37,6 +37,12 @@ export const config = {
   stateFile,
   dataDir,
   accessTokenTtl: Number(env('MCP_ACCESS_TOKEN_TTL', '3600')),
+  /** Google-inloggning via Supabase Auth (samma projekt och Google-klient som AORA). Av om listan är tom. */
+  googleLogin: {
+    supabaseUrl: env('MCP_GOOGLE_SUPABASE_URL', 'https://dfehwjlpagzlkulrhpxy.supabase.co').replace(/\/$/, ''),
+    supabaseKey: env('MCP_GOOGLE_SUPABASE_KEY', 'sb_publishable_w-rxFHNPVFNaYiuzTkHHrA_P2SP-Ob_'),
+    allowedEmails: (process.env.MCP_GOOGLE_ALLOWED_EMAILS ?? '').split(',').map((s) => s.trim().toLowerCase()).filter(Boolean),
+  },
   ga4Credentials: process.env.GOOGLE_APPLICATION_CREDENTIALS ?? `${dataDir}ga4-service-account.json`,
   ga4Extra: parseKv(process.env.GA4_EXTRA_PROPERTIES ?? ''),
   get stripeSecretKey(): string {

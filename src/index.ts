@@ -5,7 +5,7 @@ import { mcpAuthRouter } from '@modelcontextprotocol/sdk/server/auth/router.js';
 import { requireBearerAuth } from '@modelcontextprotocol/sdk/server/auth/middleware/bearerAuth.js';
 import { config } from './config.js';
 import { brands } from './brands.js';
-import { OwnerOAuthProvider } from './auth/provider.js';
+import { OwnerOAuthProvider, googleLoginEnabled } from './auth/provider.js';
 import { registerWooTools } from './woo/tools.js';
 import { registerWooProductTools } from './woo/products.js';
 import { registerGa4Tools, ga4Configured } from './ga4/tools.js';
@@ -27,7 +27,7 @@ import { registerDigestTools, scheduleDigest } from './digest.js';
 
 function buildServer(): McpServer {
   const server = new McpServer(
-    { name: 'necom-data', version: '1.8.0' },
+    { name: 'necom-data', version: '1.8.1' },
     {
       instructions:
         'NeCom butiksdata, journal och ops. Börja ALLTID med daily_digest (cachad, billig) och gå bara vidare om en flagga eller uppgiften kräver det; därefter brand_status <brand> (senaste ändring, nästa checkpoint, öppna problem) och brand_list (Meta-ID:n, marginal). Logga varje skrivande åtgärd, beslut och rapport med journal_add. sales_summary/mer_summary fungerar för alla varumärken; woo_* för WooCommerce-detaljer, supabase_sales_breakdown för egna plattformar, ga4_*, gsc_*, stripe_*/mollie_* för respektive källa. ' +
@@ -88,6 +88,31 @@ async function main(): Promise<void> {
     return res.status(out.status).type('html').send(out.html);
   });
 
+  // Google-inloggning (alternativ till lösenordet). login_token följer med i en kortlivad cookie genom Google-turen.
+  const LOGIN_COOKIE = 'necom_mcp_login';
+  const readCookie = (header: string | undefined, name: string): string => {
+    for (const part of (header ?? '').split(';')) {
+      const i = part.indexOf('=');
+      if (i > 0 && part.slice(0, i).trim() === name) return decodeURIComponent(part.slice(i + 1).trim());
+    }
+    return '';
+  };
+  app.get('/login/google', (req, res) => {
+    const t = typeof req.query.t === 'string' ? req.query.t : '';
+    const out = provider.startGoogleLogin(t);
+    if (!out.redirect) return res.status(out.status).type('html').send(out.html);
+    res.cookie(LOGIN_COOKIE, t, { httpOnly: true, secure: config.publicUrl.startsWith('https://'), sameSite: 'lax', path: '/login', maxAge: 600_000 });
+    return res.redirect(302, out.redirect);
+  });
+  app.get('/login/google/callback', async (req, res) => {
+    const t = readCookie(req.headers.cookie, LOGIN_COOKIE);
+    res.clearCookie(LOGIN_COOKIE, { path: '/login' });
+    const q = (k: string) => (typeof req.query[k] === 'string' ? (req.query[k] as string) : '');
+    const out = await provider.completeGoogleLogin(t, q('code'), q('error_description') || q('error'));
+    if (out.redirect) return res.redirect(out.status, out.redirect);
+    return res.status(out.status).type('html').send(out.html);
+  });
+
   app.use('/admin', adminRouter());
   app.use('/igflow', igflowRouter());
   app.use('/chat', chatRouter());
@@ -95,13 +120,14 @@ async function main(): Promise<void> {
   app.get('/health', (_req, res) =>
     res.json({
       ok: true,
-      version: '1.8.0',
+      version: '1.8.1',
       brands: brands().map((b) => ({ key: b.key, platform: b.platform, sales: Boolean(b.woo || b.supabase), ga4: Boolean(b.ga4Property), gsc: Boolean(b.gscSite), meta: Boolean(b.metaAccount) })),
       ga4: ga4Configured(),
       stripe: Boolean(config.stripeSecretKey),
       mollie: Boolean(config.mollieAccessToken),
       ops: config.ops.enabled,
       meta_sync: Boolean(config.metaAccessToken),
+      google_login: googleLoginEnabled(),
       knowledge: knowledgeAvailable(),
     }),
   );
@@ -138,7 +164,7 @@ async function main(): Promise<void> {
 
   const host = process.env.HOST ?? '127.0.0.1';
   app.listen(config.port, host, () => {
-    console.log(`necom-data-mcp 1.8.0 lyssnar på ${host}:${config.port} – publik URL ${config.publicUrl}/mcp`);
+    console.log(`necom-data-mcp 1.8.1 lyssnar på ${host}:${config.port} – publik URL ${config.publicUrl}/mcp`);
     console.log(`Varumärken: ${brands().map((b) => `${b.key}(${b.platform})`).join(', ') || '(inga)'} | GA4/GSC: ${config.ga4Credentials ? 'ja' : 'nej'} | Stripe: ${config.stripeSecretKey ? 'ja' : 'nej'} | Mollie: ${config.mollieAccessToken ? 'ja' : 'nej'} | Ops: ${config.ops.enabled ? 'PÅ' : 'av'}`);
   });
 }
