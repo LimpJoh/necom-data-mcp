@@ -12,6 +12,12 @@ import { checkAll, checkBrand, serviceAccountEmail } from './health.js';
 import { readJournal, appendJournal, brandStatus, ENTRY_TYPES, type EntryType } from '../journal.js';
 import { listChannels, readMessages, markSeen, addMessage, chatApiKey, ntfyTopic, summary as chatSummary } from '../chat.js';
 import { enrichedMap, syncFromGraph, loadNotes, saveNotes } from '../meta/map.js';
+import { googleLoginEnabled } from '../auth/provider.js';
+import { newPkce, googleAuthorizeUrl, googleExchange } from '../auth/google.js';
+
+const GOOGLE_BTN = '<a href="/admin/login/google" style="display:flex;gap:.6rem;align-items:center;justify-content:center;padding:.7rem;border-radius:8px;background:#fff;color:#1f2937;font-weight:600;text-decoration:none;margin:.5rem 0 1rem"><svg width="18" height="18" viewBox="0 0 48 48" aria-hidden="true"><path fill="#EA4335" d="M24 9.5c3.5 0 6.6 1.2 9.1 3.6l6.8-6.8C35.8 2.4 30.3 0 24 0 14.6 0 6.6 5.4 2.6 13.3l7.9 6.1C12.4 13.7 17.7 9.5 24 9.5z"/><path fill="#4285F4" d="M46.1 24.5c0-1.6-.1-3.1-.4-4.5H24v9h12.4c-.5 2.9-2.2 5.3-4.6 7l7.2 5.6c4.2-3.9 7.1-9.6 7.1-17.1z"/><path fill="#FBBC05" d="M10.5 28.6c-.5-1.4-.8-3-.8-4.6s.3-3.2.8-4.6l-7.9-6.1C1 16.6 0 20.2 0 24s1 7.4 2.6 10.7l7.9-6.1z"/><path fill="#34A853" d="M24 48c6.5 0 11.9-2.1 15.9-5.8l-7.2-5.6c-2 1.4-4.7 2.3-8.7 2.3-6.3 0-11.6-4.2-13.5-9.9l-7.9 6.1C6.6 42.6 14.6 48 24 48z"/></svg>Logga in med Google</a><p class="muted" style="text-align:center;margin:0 0 .5rem">eller med lösenord</p>';
+/** Pågående Google-inloggningar: id (cookie necom_admin_g) -> PKCE-verifier. */
+const googlePending = new Map<string, { verifier: string; expiresAt: number }>();
 
 interface Session {
   csrf: string;
@@ -143,8 +149,9 @@ export function adminRouter(): Router {
   const r = express.Router();
   r.use(express.urlencoded({ extended: false, limit: '1mb' }));
 
-  r.get('/login', (_req, res) => {
-    res.type('html').send(`<!doctype html><html lang="sv"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Logga in · NeCom Data</title><style>${CSS}main{max-width:380px;margin-top:10vh}</style></head><body><main><div class="card"><h1>NeCom Data – admin</h1><form method="post" action="/admin/login"><label>Lösenord</label><input type="password" name="password" autofocus required><button type="submit">Logga in</button></form></div></main></body></html>`);
+  r.get('/login', (req, res) => {
+    const fel = typeof req.query.fel === 'string' ? req.query.fel.slice(0, 200) : '';
+    res.type('html').send(`<!doctype html><html lang="sv"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Logga in · NeCom Data</title><style>${CSS}main{max-width:380px;margin-top:10vh}</style></head><body><main><div class="card"><h1>NeCom Data – admin</h1>${fel ? `<p style="color:var(--err)">${esc(fel)}</p>` : ''}${googleLoginEnabled() ? GOOGLE_BTN : ''}<form method="post" action="/admin/login"><label>Lösenord</label><input type="password" name="password" autofocus required><button type="submit">Logga in</button></form></div></main></body></html>`);
   });
 
   r.post('/login', (req, res) => {
@@ -161,11 +168,59 @@ export function adminRouter(): Router {
       return;
     }
     failed = { count: 0, until: 0 };
+    startSession(res);
+  });
+
+  // ---------- Google-inloggning (samma konton som MCP-kopplingen: MCP_GOOGLE_ALLOWED_EMAILS) ----------
+  const secure = config.publicUrl.startsWith('https') ? '; Secure' : '';
+  const startSession = (res: Response, extraCookies: string[] = []): void => {
     const id = randomBytes(24).toString('hex');
     sessions.set(id, { csrf: randomBytes(16).toString('hex'), expiresAt: now() + 3600 * 8 });
-    const secure = config.publicUrl.startsWith('https');
-    res.setHeader('Set-Cookie', `necom_admin=${id}; Path=/admin; HttpOnly; SameSite=Lax; Max-Age=28800${secure ? '; Secure' : ''}`);
+    res.setHeader('Set-Cookie', [...extraCookies, `necom_admin=${id}; Path=/admin; HttpOnly; SameSite=Lax; Max-Age=28800${secure}`]);
     res.redirect('/admin');
+  };
+  const googleFail = (res: Response, msg: string): void => {
+    res.setHeader('Set-Cookie', 'necom_admin_g=; Path=/admin/login; Max-Age=0');
+    res.redirect(`/admin/login?fel=${encodeURIComponent(msg)}`);
+  };
+
+  r.get('/login/google', (_req, res) => {
+    if (!googleLoginEnabled()) {
+      res.redirect('/admin/login');
+      return;
+    }
+    for (const [k, v] of googlePending) if (v.expiresAt < now()) googlePending.delete(k);
+    const id = randomBytes(16).toString('hex');
+    const { verifier, challenge } = newPkce();
+    googlePending.set(id, { verifier, expiresAt: now() + 600 });
+    res.setHeader('Set-Cookie', `necom_admin_g=${id}; Path=/admin/login; HttpOnly; SameSite=Lax; Max-Age=600${secure}`);
+    res.redirect(googleAuthorizeUrl(`${config.publicUrl}/admin/login/google/callback`, challenge));
+  });
+
+  r.get('/login/google/callback', async (req, res) => {
+    const m = /(?:^|;\s*)necom_admin_g=([a-f0-9]+)/.exec(req.headers.cookie ?? '');
+    const pending = m ? googlePending.get(m[1]) : undefined;
+    if (m) googlePending.delete(m[1]);
+    const code = typeof req.query.code === 'string' ? req.query.code : '';
+    if (!pending || pending.expiresAt < now() || !code) {
+      googleFail(res, 'Google-inloggningen avbröts eller gick ut. Försök igen.');
+      return;
+    }
+    let email = '';
+    try {
+      email = await googleExchange(code, pending.verifier);
+    } catch (e) {
+      console.error(`[admin] Google-inloggning misslyckades: ${e instanceof Error ? e.message : String(e)}`);
+      googleFail(res, 'Google-inloggningen misslyckades. Försök igen.');
+      return;
+    }
+    if (!config.googleLogin.allowedEmails.includes(email)) {
+      console.warn('[admin] Google-inloggning nekad: kontot finns inte i MCP_GOOGLE_ALLOWED_EMAILS');
+      googleFail(res, `${email} har inte åtkomst till admin.`);
+      return;
+    }
+    console.log(`[admin] inloggad med Google: ${email}`);
+    startSession(res, ['necom_admin_g=; Path=/admin/login; Max-Age=0']);
   });
 
   r.get('/logout', (req, res) => {
