@@ -10,7 +10,7 @@ import { brands, brandCard } from '../brands.js';
 import { loadStore, upsertBrand, deleteBrand, updateSettings, storeSync, type StoredBrand } from '../store.js';
 import { checkAll, checkBrand, serviceAccountEmail } from './health.js';
 import { readJournal, appendJournal, brandStatus, ENTRY_TYPES, type EntryType } from '../journal.js';
-import { listChannels, readMessages, markSeen, addMessage, chatApiKey, ntfyTopic, summary as chatSummary } from '../chat.js';
+import { listChannels, readMessages, markSeen, addMessage, archiveChannel, deleteChat, chatApiKey, ntfyTopic, summary as chatSummary } from '../chat.js';
 import { enrichedMap, syncFromGraph, loadNotes, saveNotes } from '../meta/map.js';
 import { googleLoginEnabled } from '../auth/provider.js';
 import { newPkce, googleAuthorizeUrl, googleExchange } from '../auth/google.js';
@@ -540,21 +540,31 @@ ${b.checks.map((c) => `<div class="chk"><span class="dot ${statusClass(c.status)
     const current = typeof req.query.channel === 'string' && list.some((c) => c.id === req.query.channel) ? String(req.query.channel) : '';
     let thread = '';
     if (current) {
-      const messages = await readMessages(current, undefined, 300);
-      await markSeen(current, 'owner');
       const ch = list.find((c) => c.id === current)!;
-      thread = `<div class="card"><h2>${esc(ch.title)} <span class="muted small">${esc(ch.id)}</span></h2>
+      const old = ch.archive.find((a) => a.n === Number(req.query.thread));
+      const messages = await readMessages(current, undefined, 500, old ? old.n : undefined);
+      if (!old) await markSeen(current, 'owner');
+      const hidden = `<input type="hidden" name="_csrf" value="${s.csrf}"><input type="hidden" name="channel" value="${esc(current)}">`;
+      const archive = ch.archive.length
+        ? `<p class="small">Arkiverade samtal: ${[...ch.archive].reverse().map((a) => `<a href="/admin/chat?channel=${encodeURIComponent(current)}&thread=${a.n}">${esc(a.started.slice(0, 10))} (${a.count})</a>`).join(' · ')}${old ? ` · <a href="/admin/chat?channel=${encodeURIComponent(current)}">Till det öppna samtalet</a>` : ''}</p>`
+        : '';
+      const tools = old
+        ? `<details style="margin-top:.75rem"><summary class="small">Radera det här samtalet</summary><form method="post" action="/admin/chat/delete">${hidden}<input type="hidden" name="thread" value="${old.n}"><p class="small">Samtalet tas bort för gott och går inte att få tillbaka.</p><button class="btn sec">Radera samtalet</button></form></details>`
+        : `<div class="row" style="margin-top:.75rem;gap:1rem"><form method="post" action="/admin/chat/archive">${hidden}<button class="btn sec" ${ch.open_count ? '' : 'disabled'}>Arkivera och börja ny chatt</button></form>
+<details><summary class="small">Radera</summary><form method="post" action="/admin/chat/delete">${hidden}<input type="hidden" name="thread" value="${ch.thread}"><p class="small">Det öppna samtalet tas bort för gott.</p><button class="btn sec">Radera samtalet</button></form>
+<form method="post" action="/admin/chat/delete">${hidden}<p class="small">Hela kanalen med alla arkiverade samtal tas bort för gott.</p><button class="btn sec">Radera hela kanalen</button></form></details></div>`;
+      thread = `<div class="card"><h2>${esc(ch.title)} <span class="muted small">${esc(ch.id)}${old ? ` · arkiverat ${esc(old.ended.slice(0, 10))}` : ''}</span></h2>${archive}
 <div id="thread" style="max-height:55vh;overflow:auto;display:flex;flex-direction:column;gap:.5rem;padding:.25rem">${messages
         .map(
           (m) => `<div style="max-width:78%;align-self:${m.from === 'owner' ? 'flex-end' : 'flex-start'};background:${m.from === 'owner' ? 'rgba(90,140,255,.18)' : 'rgba(127,127,127,.14)'};border-radius:12px;padding:.5rem .75rem"><div class="small muted">${esc(m.author)} · ${esc(m.ts.replace('T', ' ').slice(0, 16))}</div><div style="white-space:pre-wrap;overflow-wrap:anywhere">${esc(m.text)}</div></div>`,
         )
         .join('')}</div>
-<form method="post" action="/admin/chat/reply" style="margin-top:.75rem"><input type="hidden" name="_csrf" value="${s.csrf}"><input type="hidden" name="channel" value="${esc(current)}">
-<textarea name="text" required maxlength="4000" placeholder="Skriv ett svar" style="min-height:70px" autofocus></textarea><button>Skicka</button></form></div>
-<script>var t=document.getElementById('thread');t.scrollTop=t.scrollHeight;var last=${JSON.stringify(ch.last_ts)};setInterval(function(){fetch('/admin/chat/poll').then(function(r){return r.json()}).then(function(d){var f=document.querySelector('textarea[name=text]');if(d.latest>last&&!f.value)location.reload()})},8000)</script>`;
+${old ? '' : `<form method="post" action="/admin/chat/reply" style="margin-top:.75rem">${hidden}
+<textarea name="text" required maxlength="4000" placeholder="Skriv ett svar" style="min-height:70px" autofocus></textarea><button>Skicka</button></form>`}${tools}</div>
+<script>var t=document.getElementById('thread');t.scrollTop=t.scrollHeight;var last=${JSON.stringify(ch.last_ts)};setInterval(function(){fetch('/admin/chat/poll').then(function(r){return r.json()}).then(function(d){var f=document.querySelector('textarea[name=text]');if(d.latest>last&&f&&!f.value)location.reload()})},8000)</script>`;
     }
     const rows = list
-      .map((c) => `<tr><td><a href="/admin/chat?channel=${encodeURIComponent(c.id)}"><b>${esc(c.title)}</b></a>${c.unread.owner && c.id !== current ? ` <span style="background:var(--warn);color:#000;border-radius:999px;padding:0 .45rem;font-size:.75rem">${c.unread.owner}</span>` : ''}<br><span class="small muted">${esc(c.id)}</span></td><td class="small">${esc(c.last_from === 'owner' ? 'Du: ' : '')}${esc(c.last_text)}</td><td class="small muted" style="white-space:nowrap">${esc(c.last_ts.replace('T', ' ').slice(0, 16))}</td></tr>`)
+      .map((c) => `<tr><td><a href="/admin/chat?channel=${encodeURIComponent(c.id)}"><b>${esc(c.title)}</b></a>${c.unread.owner && c.id !== current ? ` <span style="background:var(--warn);color:#000;border-radius:999px;padding:0 .45rem;font-size:.75rem">${c.unread.owner}</span>` : ''}<br><span class="small muted">${esc(c.id)}</span></td><td class="small">${c.open_count ? esc(c.last_from === 'owner' ? 'Du: ' : '') + esc(c.last_text) : '<span class="muted">Ingen öppen chatt</span>'}${c.archive.length ? ` <span class="muted">· ${c.archive.length} arkiverade</span>` : ''}</td><td class="small muted" style="white-space:nowrap">${esc(c.last_ts.replace('T', ' ').slice(0, 16))}</td></tr>`)
       .join('');
     res.type('html').send(
       page(
@@ -572,6 +582,23 @@ ${b.checks.map((c) => `<div class="chk"><span class="dot ${statusClass(c.status)
 
   r.get('/chat/poll', async (_req, res) => {
     res.json(await chatSummary('owner'));
+  });
+
+  r.post('/chat/archive', async (req, res) => {
+    if (!csrfOk(req)) return res.status(403).send('CSRF');
+    const channel = String((req.body as Record<string, string>).channel ?? '');
+    if ((await listChannels()).some((c) => c.id === channel)) await archiveChannel(channel);
+    return res.redirect(`/admin/chat?channel=${encodeURIComponent(channel)}`);
+  });
+
+  r.post('/chat/delete', async (req, res) => {
+    if (!csrfOk(req)) return res.status(403).send('CSRF');
+    const f = req.body as Record<string, string>;
+    const channel = String(f.channel ?? '');
+    if (!(await listChannels()).some((c) => c.id === channel)) return res.redirect('/admin/chat');
+    const thread = Number(f.thread) > 0 ? Math.floor(Number(f.thread)) : undefined;
+    await deleteChat(channel, thread);
+    return res.redirect(thread ? `/admin/chat?channel=${encodeURIComponent(channel)}` : '/admin/chat');
   });
 
   r.post('/chat/reply', async (req, res) => {
