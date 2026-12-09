@@ -45,6 +45,7 @@ export interface ChatChannel {
 }
 
 const MAX_TEXT = 4000;
+const DUPLICATE_MS = 15000;
 const dir = () => path.join(config.dataDir, 'chat');
 const indexFile = () => path.join(dir(), 'channels.json');
 const safeId = (id: string) => id.replace(/[^a-z0-9_-]/gi, '_');
@@ -107,7 +108,7 @@ export async function readMessages(id: string, after?: string, limit = 200): Pro
   return out.slice(-Math.max(1, Math.min(500, limit)));
 }
 
-export async function addMessage(input: { channel: string; from: Side; author: string; text: string; title?: string }): Promise<{ message: ChatMessage; channel: ChatChannel }> {
+export async function addMessage(input: { channel: string; from: Side; author: string; text: string; title?: string }): Promise<{ message: ChatMessage; channel: ChatChannel; duplicate: boolean }> {
   const id = checkId(input.channel);
   const text = input.text.replace(/\r\n/g, '\n').trim().slice(0, MAX_TEXT);
   if (!text) throw new Error('Meddelandet är tomt.');
@@ -117,6 +118,12 @@ export async function addMessage(input: { channel: string; from: Side; author: s
     const now = new Date().toISOString();
     const message: ChatMessage = { id: randomBytes(6).toString('hex'), ts: now, from, author: input.author.trim().slice(0, 80) || (from === 'owner' ? 'Presentfabriken' : 'Butiken'), text };
     const other: Side = from === 'owner' ? 'peer' : 'owner';
+    // Samma text från samma sida inom några sekunder är ett dubbelklick eller ett omförsök, inte ett nytt meddelande.
+    const known = index[id];
+    if (known && known.last_from === from && Date.now() - Date.parse(known.last_ts) < DUPLICATE_MS) {
+      const recent = (await readMessages(id, undefined, 1))[0];
+      if (recent && recent.from === from && recent.text === text) return { message: recent, channel: known, duplicate: true };
+    }
     const channel: ChatChannel = index[id] ?? { id, brand: id.split(':')[0], title: '', created: now, last_ts: now, last_from: from, last_text: '', count: 0, seen: { peer: '', owner: '' }, unread: { peer: 0, owner: 0 } };
     if (input.title && input.title.trim()) channel.title = input.title.trim().slice(0, 120);
     if (!channel.title) channel.title = id;
@@ -132,9 +139,9 @@ export async function addMessage(input: { channel: string; from: Side; author: s
     await fs.mkdir(dir(), { recursive: true, mode: 0o700 });
     await fs.appendFile(channelFile(id), JSON.stringify(message) + '\n', { mode: 0o600 });
     await writeIndex(index);
-    return { message, channel };
+    return { message, channel, duplicate: false };
   });
-  if (from === 'peer') void notify(result.channel, result.message);
+  if (from === 'peer' && !result.duplicate) void notify(result.channel, result.message);
   return result;
 }
 
