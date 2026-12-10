@@ -27,7 +27,7 @@ import { registerDigestTools, scheduleDigest } from './digest.js';
 
 function buildServer(): McpServer {
   const server = new McpServer(
-    { name: 'necom-data', version: '1.9.0' },
+    { name: 'necom-data', version: '1.10.0' },
     {
       instructions:
         'NeCom butiksdata, journal och ops. Börja ALLTID med daily_digest (cachad, billig) och gå bara vidare om en flagga eller uppgiften kräver det; därefter brand_status <brand> (senaste ändring, nästa checkpoint, öppna problem) och brand_list (Meta-ID:n, marginal). Logga varje skrivande åtgärd, beslut och rapport med journal_add. sales_summary/mer_summary fungerar för alla varumärken; woo_* för WooCommerce-detaljer, supabase_sales_breakdown för egna plattformar, ga4_*, gsc_*, stripe_*/mollie_* för respektive källa. ' +
@@ -120,7 +120,7 @@ async function main(): Promise<void> {
   app.get('/health', (_req, res) =>
     res.json({
       ok: true,
-      version: '1.9.0',
+      version: '1.10.0',
       brands: brands().map((b) => ({ key: b.key, platform: b.platform, sales: Boolean(b.woo || b.supabase), ga4: Boolean(b.ga4Property), gsc: Boolean(b.gscSite), meta: Boolean(b.metaAccount) })),
       ga4: ga4Configured(),
       stripe: Boolean(config.stripeSecretKey),

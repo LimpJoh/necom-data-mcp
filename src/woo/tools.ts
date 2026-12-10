@@ -68,7 +68,9 @@ export function registerWooTools(server: McpServer): void {
               aov_pct: current.totals.aov && previous.totals.aov ? pct(current.totals.aov - previous.totals.aov, previous.totals.aov) : null,
             }
           : null;
-        return textResult({ store: s.name, currency: 'SEK', ...current, previous_period: previous ? { period: previous.period, totals: previous.totals } : null, change_vs_previous: change });
+        // Återförsäljardelen: räknas den dag ordern levereras och faktureras butiken, inte i kassan.
+        const reseller = await resellerStats(client, range.since, range.until);
+        return textResult({ store: s.name, currency: 'SEK', ...current, reseller, previous_period: previous ? { period: previous.period, totals: previous.totals } : null, change_vs_previous: change });
       } catch (e) {
         return errorResult(e);
       }
@@ -179,6 +181,57 @@ export function registerWooTools(server: McpServer): void {
   );
 
   server.registerTool(
+    'woo_reseller_invoicing',
+    {
+      title: 'Fakturaunderlag för återförsäljare',
+      description:
+        'Underlag per butik för månadsfakturan till återförsäljare (ÅF): levererade order i perioden med rader (antal och belopp ex moms), frakt, moms, summa, ordernummer och order-id. state=bill (default) ger levererade order som inte står på någon faktura, billed de som redan är fakturerade, done alla levererade. En order räknas på leveransdagen. Använd underlaget för att skapa fakturor i Accounted och märk sedan orderna med woo_reseller_mark_invoiced.',
+      inputSchema: {
+        store: storeParam,
+        month: z.string().regex(/^\d{4}-\d{2}$/).optional().describe('Månad YYYY-MM. Utelämna för allt som väntar på faktura.'),
+        state: z.enum(['bill', 'billed', 'done']).optional(),
+      },
+    },
+    async ({ store, month, state }) => {
+      try {
+        const s = getStore(store);
+        const { data } = await new WooClient(s).get<{ period: unknown; state: string; currency: string; shops: Record<string, unknown>[] }>('necom-design/v1', 'af/invoicing', { month, state });
+        // Kontaktuppgifter lämnar inte servern: butiken identifieras med namn och org.nr.
+        const shops = data.shops.map(({ email: _e, address: _a, ...rest }) => rest);
+        return textResult({ store: s.name, ...data, shops });
+      } catch (e) {
+        return errorResult(e);
+      }
+    },
+  );
+
+  server.registerTool(
+    'woo_reseller_mark_invoiced',
+    {
+      title: 'Märk återförsäljarorder som fakturerade',
+      description: 'Sätter fakturans nummer på levererade återförsäljarorder, så att de försvinner ur underlaget. Kräver confirm=true: visa Linus vilka order och vilket fakturanummer först. undo=true tar bort märkningen.',
+      inputSchema: {
+        store: storeParam,
+        order_ids: z.array(z.number().int().positive()).min(1).max(500),
+        invoice: z.string().max(40).optional().describe('Fakturans nummer i Accounted.'),
+        undo: z.boolean().optional(),
+        confirm: z.boolean().optional(),
+      },
+    },
+    async ({ store, order_ids, invoice, undo, confirm }) => {
+      try {
+        const s = getStore(store);
+        if (!undo && !invoice?.trim()) throw new Error('Ange invoice, eller undo=true för att ta bort märkningen.');
+        if (!confirm) return textResult({ done: false, needs_confirm: true, store: s.name, order_ids, invoice: undo ? null : invoice, note: 'Inget är ändrat. Anropa igen med confirm=true när Linus har sagt ja.' });
+        const out = await new WooClient(s).post<{ marked: number[]; invoice: string }>('necom-design/v1', 'af/invoiced', { orders: order_ids, invoice: invoice ?? '', undo: !!undo });
+        return textResult({ done: true, store: s.name, ...out, skipped: order_ids.filter((id) => !out.marked.includes(id)) });
+      } catch (e) {
+        return errorResult(e);
+      }
+    },
+  );
+
+  server.registerTool(
     'woo_orders_list',
     {
       title: 'Orderlista (utan persondata)',
@@ -220,6 +273,42 @@ export function registerWooTools(server: McpServer): void {
       }
     },
   );
+}
+
+interface ResellerSums {
+  orders: number;
+  items: number;
+  net: number;
+  freight: number;
+  tax: number;
+  total: number;
+}
+interface ResellerStats {
+  delivered: ResellerSums;
+  placed: ResellerSums;
+  to_invoice: ResellerSums;
+  in_progress: ResellerSums;
+}
+
+/** Återförsäljarorder i butiken, om butiken har NeCom Designs återförsäljarportal. Annars null. */
+async function resellerStats(client: WooClient, since: string, until: string) {
+  try {
+    const { data } = await client.get<ResellerStats>('necom-design/v1', 'af/stats', { since, until });
+    if (!data?.delivered) return null;
+    return {
+      note: 'Återförsäljarorder (ÅF) betalas via månadsfaktura. delivered = levererat i perioden, det som räknas som ÅF-försäljning. placed = lagt i perioden och ingår redan i totals ovan; dra av placed för ren webbutiksförsäljning.',
+      delivered_net_incl_freight: round(data.delivered.net + data.delivered.freight),
+      delivered_orders: data.delivered.orders,
+      delivered_items: data.delivered.items,
+      placed_net_goods: round(data.placed.net),
+      placed_orders: data.placed.orders,
+      to_invoice_incl_tax: round(data.to_invoice.total),
+      to_invoice_orders: data.to_invoice.orders,
+      in_progress_orders: data.in_progress.orders,
+    };
+  } catch {
+    return null;
+  }
 }
 
 async function summary(client: WooClient, since: string, until: string, interval: 'day' | 'week' | 'month') {
