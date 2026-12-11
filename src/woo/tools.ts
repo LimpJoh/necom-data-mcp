@@ -181,6 +181,54 @@ export function registerWooTools(server: McpServer): void {
   );
 
   server.registerTool(
+    'site_api',
+    {
+      title: 'Sajtens inställningar och sidor (WordPress/WooCommerce REST)',
+      description:
+        'Läser och ändrar en butiks inställningar och innehåll direkt via REST, utan tilläggsuppdatering: fraktzoner och fraktsätt (wc/v3 shipping/zones, shipping/zones/<id>/methods), fraktklasser (products/shipping_classes), WooCommerce-inställningar (settings/<grupp>/<id>), betalsätt, moms, rabattkoder, kategorier och sidor/inlägg/menyer (wp/v2 pages, posts, menus, menu-items, settings). GET går direkt. POST, PUT och DELETE kräver confirm=true: beskriv först för Linus exakt vad som ändras, och logga efteråt med journal_add. Order, kunder, användare och kommentarer nås inte härifrån (persondata). Använd _fields i params för att hålla svaren små.',
+      inputSchema: {
+        store: storeParam,
+        method: z.enum(['GET', 'POST', 'PUT', 'DELETE']).optional().describe('Default GET.'),
+        namespace: z.enum(['wc/v3', 'wp/v2']).describe('wc/v3 för WooCommerce, wp/v2 för sidor, inlägg, menyer och WordPress-inställningar.'),
+        path: z.string().min(1).max(200).describe('T.ex. "shipping/zones", "shipping/zones/1/methods/3", "settings/shipping", "pages", "pages/12".'),
+        params: z.record(z.union([z.string(), z.number()])).optional().describe('Frågeparametrar för GET, t.ex. { per_page: 50, _fields: "id,title,slug" }.'),
+        body: z.record(z.unknown()).optional().describe('Det som ska sparas vid POST/PUT. DELETE: t.ex. { force: true }.'),
+        confirm: z.boolean().optional(),
+      },
+    },
+    async ({ store, method, namespace, path, params, body, confirm }) => {
+      try {
+        const s = getStore(store);
+        const verb = method ?? 'GET';
+        const clean = path.replace(/^\/+|\/+$/g, '');
+        if (!/^[a-z0-9_\-\/.]+$/i.test(clean) || clean.includes('..')) throw new Error('Ogiltig sökväg.');
+        const first = clean.split('/')[0];
+        const allowed: Record<string, string[]> = {
+          'wc/v3': ['shipping', 'shipping_methods', 'settings', 'payment_gateways', 'taxes', 'coupons', 'products', 'data', 'system_status'],
+          'wp/v2': ['pages', 'posts', 'media', 'categories', 'tags', 'settings', 'menus', 'menu-items', 'menu-locations', 'themes', 'plugins', 'types', 'taxonomies'],
+        };
+        if (!allowed[namespace].includes(first)) throw new Error(`"${first}" nås inte via site_api. Tillåtet i ${namespace}: ${allowed[namespace].join(', ')}.`);
+        // Läsning räcker för sådant som inte ska ändras härifrån.
+        if (verb !== 'GET' && ['system_status', 'data', 'themes', 'plugins', 'types', 'taxonomies'].includes(first)) throw new Error(`${first} går bara att läsa härifrån.`);
+        const client = new WooClient(s);
+        const short = (data: unknown) => {
+          const text = JSON.stringify(data);
+          return text.length > 14000 ? { truncated: true, note: 'Svaret är avkortat. Begränsa med _fields eller per_page.', data: text.slice(0, 14000) } : { data };
+        };
+        if (verb === 'GET') {
+          const out = await client.get<unknown>(namespace, clean, params ?? {});
+          return textResult({ store: s.name, total: out.total || undefined, total_pages: out.totalPages > 1 ? out.totalPages : undefined, ...short(out.data) });
+        }
+        if (!confirm) return textResult({ done: false, needs_confirm: true, store: s.name, method: verb, namespace, path: clean, body: body ?? {}, note: 'Inget är ändrat. Beskriv ändringen för Linus och anropa igen med confirm=true när han har sagt ja.' });
+        const out = verb === 'POST' ? await client.post<unknown>(namespace, clean, body ?? {}) : verb === 'PUT' ? await client.put<unknown>(namespace, clean, body ?? {}) : await client.delete<unknown>(namespace, clean, body ?? {});
+        return textResult({ done: true, store: s.name, method: verb, namespace, path: clean, ...short(out) });
+      } catch (e) {
+        return errorResult(e);
+      }
+    },
+  );
+
+  server.registerTool(
     'woo_reseller_invoicing',
     {
       title: 'Fakturaunderlag för återförsäljare',

@@ -23,7 +23,7 @@ export interface WooOrder {
 }
 
 /** Namnrymder servern får anropa. necom-design/v1 är designtilläggets produktimport. */
-export type WooNamespace = 'wc/v3' | 'wc-analytics' | 'necom-design/v1';
+export type WooNamespace = 'wc/v3' | 'wc-analytics' | 'necom-design/v1' | 'wp/v2';
 
 export class WooClient {
   constructor(private store: WooStore) {}
@@ -50,7 +50,7 @@ export class WooClient {
     };
   }
 
-  private async send<T>(method: 'POST' | 'PUT', namespace: WooNamespace, endpoint: string, body: unknown): Promise<T> {
+  private async send<T>(method: 'POST' | 'PUT' | 'DELETE', namespace: WooNamespace, endpoint: string, body: unknown): Promise<T> {
     const res = await fetch(`${this.store.url}/wp-json/${namespace}/${endpoint}`, {
       method,
       headers: { Authorization: this.authHeader, Accept: 'application/json', 'Content-Type': 'application/json', 'User-Agent': 'necom-data-mcp/1.0' },
@@ -70,6 +70,10 @@ export class WooClient {
 
   put<T = unknown>(namespace: WooNamespace, endpoint: string, body: unknown): Promise<T> {
     return this.send<T>('PUT', namespace, endpoint, body);
+  }
+
+  delete<T = unknown>(namespace: WooNamespace, endpoint: string, body: unknown = {}): Promise<T> {
+    return this.send<T>('DELETE', namespace, endpoint, body);
   }
 
   /** Hämtar alla ordrar i ett datumintervall (skapade), paginerat. maxOrders skyddar mot jättebutiker. */
