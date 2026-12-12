@@ -70,7 +70,7 @@ async function handler(req: Request, res: Response): Promise<void> {
     res.json({ site: domain, brand: brand.key, ga4: null });
     return;
   }
-  const since = '90d';
+  const since = new Date(Date.now() - 90 * 86_400_000).toISOString().slice(0, 10);
   const [ageGender, device, country] = await Promise.all([
     dims(brand.key, since, ['userAgeBracket', 'userGender'], (r) => ({ age: r.userAgeBracket, gender: r.userGender })),
     dims(brand.key, since, ['deviceCategory'], (r) => ({ device: r.deviceCategory })),
