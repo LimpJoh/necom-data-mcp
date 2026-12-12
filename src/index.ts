@@ -24,6 +24,7 @@ import { registerMetaMapTools, syncAll as syncMetaMaps } from './meta/map.js';
 import { adminRouter } from './admin/router.js';
 import { loadStore } from './store.js';
 import { registerDigestTools, scheduleDigest } from './digest.js';
+import { insightsFeedRouter } from './feed/insights.js';
 
 function buildServer(): McpServer {
   const server = new McpServer(
@@ -116,6 +117,7 @@ async function main(): Promise<void> {
   app.use('/admin', adminRouter());
   app.use('/igflow', igflowRouter());
   app.use('/chat', chatRouter());
+  app.use(insightsFeedRouter());
   app.get('/', (_req, res) => res.redirect('/admin'));
   app.get('/health', (_req, res) =>
     res.json({
