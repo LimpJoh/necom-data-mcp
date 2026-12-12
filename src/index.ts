@@ -25,6 +25,7 @@ import { adminRouter } from './admin/router.js';
 import { loadStore } from './store.js';
 import { registerDigestTools, scheduleDigest } from './digest.js';
 import { insightsFeedRouter } from './feed/insights.js';
+import { audienceFeedRouter } from './feed/audience.js';
 import { registerLedeTools } from './lede/tools.js';
 
 function buildServer(): McpServer {
@@ -120,6 +121,7 @@ async function main(): Promise<void> {
   app.use('/igflow', igflowRouter());
   app.use('/chat', chatRouter());
   app.use(insightsFeedRouter());
+  app.use(audienceFeedRouter());
   app.get('/', (_req, res) => res.redirect('/admin'));
   app.get('/health', (_req, res) =>
     res.json({
