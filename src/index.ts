@@ -25,6 +25,7 @@ import { adminRouter } from './admin/router.js';
 import { loadStore } from './store.js';
 import { registerDigestTools, scheduleDigest } from './digest.js';
 import { insightsFeedRouter } from './feed/insights.js';
+import { registerLedeTools } from './lede/tools.js';
 
 function buildServer(): McpServer {
   const server = new McpServer(
@@ -53,6 +54,7 @@ function buildServer(): McpServer {
   registerKnowledgeTools(server);
   registerIgflowTools(server);
   registerChatTools(server);
+  registerLedeTools(server);
   return server;
 }
 
