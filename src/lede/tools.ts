@@ -182,4 +182,34 @@ export function registerLedeTools(server: McpServer): void {
       }
     },
   );
+
+  server.registerTool(
+    'lede_audit',
+    {
+      title: 'LEDE – granska en sida (gratis, inga ändringar)',
+      description:
+        'Kör on-page-granskningen på en befintlig sida och returnerar poäng (0–100) och problem. Skriver INTE om och publicerar inget – ren rapport.',
+      inputSchema: {
+        site: z.string().describe('Sajtens namn, domän eller id.'),
+        url: z.string().describe('Sidans fullständiga URL att granska.'),
+      },
+    },
+    async ({ site, url }) => {
+      try {
+        const base = (process.env.LEDE_URL ?? 'http://127.0.0.1:3000').replace(/\/+$/, '');
+        const token = process.env.LEDE_CRON_SECRET;
+        if (!token) throw new Error('LEDE_CRON_SECRET saknas i serverns env.');
+        const res = await fetch(`${base}/api/sites/audit`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ token, site, url }),
+        });
+        const body = await res.text();
+        if (!res.ok) throw new Error(`LEDE svarade ${res.status}: ${body.slice(0, 200)}`);
+        return textResult(JSON.parse(body));
+      } catch (e) {
+        return errorResult(e);
+      }
+    },
+  );
 }
